@@ -75,3 +75,34 @@ fn accepts_simple_archive() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "ok.txt");
 }
+
+#[test]
+fn reads_manifest_bytes() {
+    let manifest = b"schema = 1\n[package]\nid = \"org.example.app\"\nname = \"Example\"\nversion = \"1.0.0\"\ndescription = \"d\"\n";
+    let tar_bytes = zstd_tar(|b| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        header.set_path("depot.toml").unwrap();
+        header.set_cksum();
+        b.append(&header, &manifest[..]).unwrap();
+    });
+    let bytes = depot_core::archive::read_manifest_bytes(&tar_bytes[..]).unwrap();
+    assert_eq!(bytes, manifest);
+}
+
+#[test]
+fn missing_manifest_is_an_error() {
+    let tar_bytes = zstd_tar(|b| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_cksum();
+        header.set_path("other.txt").unwrap();
+        header.set_cksum();
+        b.append(&header, &b"x"[..]).unwrap();
+    });
+    let err = depot_core::archive::read_manifest_bytes(&tar_bytes[..]).unwrap_err();
+    assert!(format!("{err}").contains("missing depot.toml"));
+}

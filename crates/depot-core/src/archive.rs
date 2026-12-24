@@ -93,3 +93,32 @@ pub fn inspect<R: Read>(reader: R, limits: Limits) -> Result<Vec<EntryInfo>> {
     }
     Ok(out)
 }
+
+/// Maximum size of `depot.toml` we will read from an archive.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Extract and return the raw bytes of `depot.toml` from a `.dpk` archive.
+///
+/// # Errors
+/// Returns an error if the archive is malformed, the manifest is missing,
+/// unsafe, or exceeds [`MAX_MANIFEST_BYTES`].
+pub fn read_manifest_bytes<R: Read>(reader: R) -> Result<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(reader)?;
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = validate_path(&entry.path().map_err(|e| Error::Archive(e.to_string()))?)?;
+        if path == "depot.toml" {
+            let size = entry.header().size()?;
+            if size > MAX_MANIFEST_BYTES {
+                return Err(Error::LimitExceeded("manifest too large"));
+            }
+            let capacity =
+                usize::try_from(size).map_err(|_| Error::LimitExceeded("manifest too large"))?;
+            let mut buf = Vec::with_capacity(capacity);
+            entry.read_to_end(&mut buf)?;
+            return Ok(buf);
+        }
+    }
+    Err(Error::Archive("missing depot.toml".into()))
+}
