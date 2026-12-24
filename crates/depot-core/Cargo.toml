@@ -1,0 +1,22 @@
+[package]
+name = "depot-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core types and validation for Depot packages and repositories."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"
+tar = "0.4"
+zstd = "0.13"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tar = "0.4"
+zstd = "0.13"
