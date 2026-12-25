@@ -12,5 +12,5 @@ pub use depot_format::{
 
 pub use depot_format::error::{Error, Result};
 pub use depot_format::manifest::{
-    Architecture, Compatibility, ConfigFile, Dependency, Hooks, Manifest, Package,
+    Architecture, Compatibility, ConfigFile, Dependency, Hooks, Manifest, Package, PackageRelation,
 };

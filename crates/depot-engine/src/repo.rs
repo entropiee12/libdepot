@@ -46,13 +46,7 @@ impl RepoConfig {
                 self.id
             )));
         }
-        if self.url.scheme() != "https" && self.url.scheme() != "file" {
-            return Err(EngineError::InvalidRepoConfig(format!(
-                "repository '{}' must use https or file URL scheme, got '{}'",
-                self.id,
-                self.url.scheme()
-            )));
-        }
+        crate::trust::validate_repo_url(&self.id, &self.url)?;
         Ok(())
     }
 }

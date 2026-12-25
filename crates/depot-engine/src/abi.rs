@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Shared-library ABI and architecture compatibility checks for `.dpk` packages.
+//!
+//! Canonical ABI mapping:
+//! | Android ABI | Rust Android target | Depot `.dpk` arch |
+//! |---|---|---|
+//! | `arm64-v8a` | `aarch64-linux-android` | `arm64` |
+//! | `x86_64` | `x86_64-linux-android` | `x86_64` |
 
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -11,33 +17,59 @@ use crate::error::{EngineError, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Arch {
-    /// 64-bit ARM (`arm64-v8a` on Android).
+    /// 64-bit ARM (`arm64-v8a` / `aarch64-linux-android` / `arm64`).
     Arm64,
-    /// 64-bit x86 (`x86_64` on Android).
+    /// 64-bit x86 (`x86_64` / `x86_64-linux-android` / `x86_64`).
     X86_64,
 }
 
 impl Arch {
-    /// Parse an architecture string (`arm64`, `arm64-v8a`, `aarch64`, `x86_64`, `x86-64`).
+    /// Parse an architecture string from any canonical representation
+    /// (`arm64`, `arm64-v8a`, `aarch64`, `aarch64-linux-android`,
+    /// `x86_64`, `x86-64`, `amd64`, `x86_64-linux-android`).
     ///
     /// # Errors
     /// Returns [`EngineError::AbiMismatch`] if the architecture string is unrecognized.
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "arm64" | "arm64-v8a" | "aarch64" => Ok(Self::Arm64),
-            "x86_64" | "x86-64" | "amd64" => Ok(Self::X86_64),
+            "arm64" | "arm64-v8a" | "aarch64" | "aarch64-linux-android" => Ok(Self::Arm64),
+            "x86_64" | "x86-64" | "amd64" | "x86_64-linux-android" => Ok(Self::X86_64),
             other => Err(EngineError::AbiMismatch(format!(
                 "unsupported architecture '{other}'"
             ))),
         }
     }
 
-    /// Return the canonical Depot architecture name.
+    /// Return the canonical Depot `.dpk` architecture name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
+        self.dpk_arch()
+    }
+
+    /// Return the canonical Depot `.dpk` architecture name (`arm64` / `x86_64`).
+    #[must_use]
+    pub const fn dpk_arch(self) -> &'static str {
         match self {
             Self::Arm64 => "arm64",
             Self::X86_64 => "x86_64",
+        }
+    }
+
+    /// Return the canonical Android ABI name (`arm64-v8a` / `x86_64`).
+    #[must_use]
+    pub const fn android_abi(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64-v8a",
+            Self::X86_64 => "x86_64",
+        }
+    }
+
+    /// Return the canonical Rust Android target triple.
+    #[must_use]
+    pub const fn rust_android_target(self) -> &'static str {
+        match self {
+            Self::Arm64 => "aarch64-linux-android",
+            Self::X86_64 => "x86_64-linux-android",
         }
     }
 }

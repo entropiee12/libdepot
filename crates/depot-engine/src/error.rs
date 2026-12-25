@@ -83,6 +83,19 @@ pub enum EngineError {
     #[error("package state error: {0}")]
     PackageState(String),
 
+    /// Package is held/pinned and cannot be upgraded or removed without explicit override.
+    #[error("package '{package_id}' is held{}", reason.as_deref().map_or_else(String::new, |r| format!(": {r}")))]
+    PackageHeld {
+        /// Held package identifier.
+        package_id: String,
+        /// Optional hold reason.
+        reason: Option<String>,
+    },
+
+    /// SQLite database failed integrity verification.
+    #[error("database integrity check failed: {0}")]
+    DatabaseIntegrity(String),
+
     /// Exclusive file ownership conflict detected.
     #[error("file ownership conflict at {path}: owned by {owner}, requested by {requester}")]
     OwnershipConflict {

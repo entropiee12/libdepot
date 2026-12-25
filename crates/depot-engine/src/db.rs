@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! SQLite package state database with exclusive file ownership and transaction journal.
+//! SQLite package state database with exclusive file ownership, package holds,
+//! user config preservation preferences, integrity checking, and transaction journal.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -11,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EngineError, Result};
 
 /// Policy governing how package-defined configuration files behave on upgrade/remove.
+///
+/// Precedence rule:
+/// **explicit user setting > package default > [`ConfigPolicy::Preserve`] if undefined**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigPolicy {
@@ -47,6 +52,13 @@ impl ConfigPolicy {
                 "unknown config policy '{other}'"
             ))),
         }
+    }
+
+    /// Resolve effective config preservation policy using strict precedence:
+    /// explicit user setting > package default > [`ConfigPolicy::Preserve`].
+    #[must_use]
+    pub fn resolve(user_override: Option<Self>, package_default: Option<Self>) -> Self {
+        user_override.or(package_default).unwrap_or(Self::Preserve)
     }
 }
 
@@ -180,6 +192,17 @@ pub struct InstalledPackage {
     pub files: Vec<InstalledFileRecord>,
 }
 
+/// Package hold/pin record stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageHold {
+    /// Held package identifier.
+    pub package_id: String,
+    /// Optional human-readable hold reason.
+    pub reason: Option<String>,
+    /// RFC-3339 timestamp when the hold was created.
+    pub created_at: String,
+}
+
 /// Persisted transaction journal row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransactionRecord {
@@ -268,6 +291,19 @@ impl PackageDb {
                 FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS package_holds (
+                package_id TEXT PRIMARY KEY,
+                reason     TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS config_preferences (
+                package_id TEXT NOT NULL,
+                path       TEXT NOT NULL,
+                policy     TEXT NOT NULL,
+                PRIMARY KEY (package_id, path)
+            );
+
             CREATE TABLE IF NOT EXISTS transactions (
                 id           TEXT PRIMARY KEY,
                 kind         TEXT NOT NULL,
@@ -284,6 +320,21 @@ impl PackageDb {
             ",
         )?;
         Ok(())
+    }
+
+    /// Run SQLite `PRAGMA integrity_check` and return an error if any inconsistency is found.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::DatabaseIntegrity`] if the database reports anything other than `"ok"`.
+    pub fn integrity_check(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check")?;
+        let results = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if results.len() == 1 && results[0].eq_ignore_ascii_case("ok") {
+            return Ok(());
+        }
+        Err(EngineError::DatabaseIntegrity(results.join("; ")))
     }
 
     /// Look up which installed package currently owns `rel_path`.
@@ -398,6 +449,21 @@ impl PackageDb {
         Ok(ids)
     }
 
+    /// List all installed package records sorted by ID.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] or [`EngineError::Transaction`] on corrupt data.
+    pub fn list_packages(&self) -> Result<Vec<InstalledPackage>> {
+        let ids = self.list_package_ids()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(pkg) = self.get_package(&id)? {
+                out.push(pkg);
+            }
+        }
+        Ok(out)
+    }
+
     /// Insert or replace an installed package record atomically, enforcing exclusive file ownership.
     ///
     /// # Errors
@@ -405,7 +471,6 @@ impl PackageDb {
     pub fn upsert_package(&mut self, pkg: &InstalledPackage) -> Result<()> {
         let tx = self.conn.transaction()?;
 
-        // Check exclusive ownership before mutating anything.
         for f in &pkg.files {
             let existing: Option<String> = tx
                 .query_row(
@@ -489,6 +554,145 @@ impl PackageDb {
         let affected = self
             .conn
             .execute("DELETE FROM packages WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// Place a hold/pin on `package_id`, preventing upgrades or removals without explicit override.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn hold_package(&self, package_id: &str, reason: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO package_holds (package_id, reason, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(package_id) DO UPDATE SET
+                 reason = excluded.reason,
+                 created_at = excluded.created_at",
+            params![package_id, reason, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a hold/pin from `package_id`. Returns `true` if a hold existed.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn unhold_package(&self, package_id: &str) -> Result<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM package_holds WHERE package_id = ?1",
+            params![package_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Check whether `package_id` is currently held.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn get_hold(&self, package_id: &str) -> Result<Option<PackageHold>> {
+        let hold = self
+            .conn
+            .query_row(
+                "SELECT package_id, reason, created_at FROM package_holds WHERE package_id = ?1",
+                params![package_id],
+                |r| {
+                    Ok(PackageHold {
+                        package_id: r.get(0)?,
+                        reason: r.get(1)?,
+                        created_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(hold)
+    }
+
+    /// List all active package holds sorted by package ID.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn list_holds(&self) -> Result<Vec<PackageHold>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT package_id, reason, created_at FROM package_holds ORDER BY package_id ASC",
+        )?;
+        let holds = stmt
+            .query_map([], |r| {
+                Ok(PackageHold {
+                    package_id: r.get(0)?,
+                    reason: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(holds)
+    }
+
+    /// Return a map of held package IDs to their currently installed versions
+    /// (for passing into [`crate::resolver::ResolveOptions::held_packages`]).
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn held_installed_versions(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.version
+             FROM package_holds h
+             INNER JOIN packages p ON p.id = h.package_id
+             ORDER BY p.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Persist an explicit user config preservation preference for `(package_id, rel_path)`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn set_config_pref(
+        &self,
+        package_id: &str,
+        rel_path: &str,
+        policy: ConfigPolicy,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO config_preferences (package_id, path, policy)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(package_id, path) DO UPDATE SET policy = excluded.policy",
+            params![package_id, rel_path, policy.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Retrieve an explicit user config preservation preference, if set.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] or [`EngineError::Transaction`] on corrupt data.
+    pub fn get_config_pref(
+        &self,
+        package_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<ConfigPolicy>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT policy FROM config_preferences WHERE package_id = ?1 AND path = ?2",
+                params![package_id, rel_path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.as_deref().map(ConfigPolicy::parse).transpose()
+    }
+
+    /// Remove a user config preference for `(package_id, rel_path)`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn clear_config_pref(&self, package_id: &str, rel_path: &str) -> Result<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM config_preferences WHERE package_id = ?1 AND path = ?2",
+            params![package_id, rel_path],
+        )?;
         Ok(affected > 0)
     }
 

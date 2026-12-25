@@ -1,106 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! TUF-compatible metadata verification and SHA-256 download verification.
+//! TUF repository verification and artifact downloads backed by [`tough`].
 //!
-//! This module provides strict, deterministic verification of signed repository
-//! metadata (`root`, `targets`) using Ed25519 signatures, threshold enforcement,
-//! expiration checks, and rollback protection, plus streaming/bounded SHA-256
-//! verification for downloaded `.dpk` artifacts.
-//!
-//! It is intentionally decoupled from a specific HTTP runtime behind the
-//! [`ArtifactFetcher`] trait so higher layers can plug in `reqwest`/`rustls`
-//! or `tough` transport adapters while core trust logic stays testable offline.
+//! Uses `tough` (`reqwest` 0.13 + `rustls` + `aws-lc-rs`, no OpenSSL) for:
+//! - Pinned trusted root metadata and sequential root key rotation (`N+1.root.json`).
+//! - `timestamp`, `snapshot`, and `targets` signature/threshold verification.
+//! - Expiration enforcement (`ExpirationEnforcement::Safe`).
+//! - Rollback and freeze protection persisted per repository in a dedicated datastore.
+//! - Exact artifact length and SHA-256 digest verification on download.
+//! - `https://` and local `file://` transport ONLY (refuses plaintext `http://` or
+//!   downgrades to unsigned repositories).
 
-use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
-use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use futures::StreamExt;
+use tough::{
+    ExpirationEnforcement, FilesystemTransport, HttpTransportBuilder, Repository, RepositoryLoader,
+    TargetName,
+};
+use url::Url;
 
 use crate::error::{EngineError, Result};
 
-/// Signed metadata envelope mirroring TUF's `Signed` structure.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedMetadata<T> {
-    /// Signatures keyed by hex-encoded SHA-256 key ID of the Ed25519 public key.
-    pub signatures: Vec<MetadataSignature>,
-    /// Signed metadata payload.
-    pub signed: T,
-}
-
-/// Single detached Ed25519 signature over the canonical JSON encoding of `signed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MetadataSignature {
-    /// Hex-encoded SHA-256 digest of the raw 32-byte Ed25519 public key.
-    pub keyid: String,
-    /// Hex-encoded 64-byte Ed25519 signature.
-    pub sig: String,
-}
-
-/// Trusted Ed25519 public key entry inside [`RootMetadata`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustedKey {
-    /// Key type (must be `"ed25519"`).
-    pub keytype: String,
-    /// Hex-encoded 32-byte Ed25519 public key.
-    pub keyval: String,
-}
-
-/// Role delegation policy (key IDs and signing threshold).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RolePolicy {
-    /// Authorized key IDs for this role.
-    pub keyids: Vec<String>,
-    /// Minimum distinct valid signatures required.
-    pub threshold: usize,
-}
-
-/// TUF-compatible root metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RootMetadata {
-    /// Monotonic metadata version number (rollback-protected).
-    pub version: u64,
-    /// Expiration timestamp in UTC.
-    pub expires: DateTime<Utc>,
-    /// Authorized keys indexed by key ID.
-    pub keys: BTreeMap<String, TrustedKey>,
-    /// Per-role signing policies (`"root"`, `"targets"`).
-    pub roles: BTreeMap<String, RolePolicy>,
-}
-
-/// Artifact metadata recorded in [`TargetsMetadata`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TargetInfo {
-    /// Expected artifact length in bytes.
-    pub length: u64,
-    /// Expected hashes keyed by algorithm name (must include `"sha256"`).
-    pub hashes: BTreeMap<String, String>,
-}
-
-/// TUF-compatible targets metadata mapping artifact paths to digests and sizes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TargetsMetadata {
-    /// Monotonic metadata version number (rollback-protected).
-    pub version: u64,
-    /// Expiration timestamp in UTC.
-    pub expires: DateTime<Utc>,
-    /// Map of relative target path (e.g. `"packages/org.example.app-1.0.0.dpk"`) to metadata.
-    pub targets: BTreeMap<String, TargetInfo>,
-}
-
-/// Compute the lowercase hex SHA-256 digest of `bytes`.
+/// Compute the lowercase hex SHA-256 digest of `bytes` (delegating to `depot-core`/`depot-format`).
 #[must_use]
 pub fn compute_sha256(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-/// Compute the canonical key ID for a raw 32-byte Ed25519 public key.
-#[must_use]
-pub fn ed25519_key_id(public_key_bytes: &[u8; 32]) -> String {
-    compute_sha256(public_key_bytes)
+    depot_core::digest::sha256_bytes(bytes)
 }
 
 /// Verify that `bytes` match `expected_sha256` (case-insensitive hex).
@@ -120,211 +45,288 @@ pub fn verify_sha256(target: &str, bytes: &[u8], expected_sha256: &str) -> Resul
     Ok(())
 }
 
-/// Canonical JSON serialization helper used for signing and verifying metadata.
+/// Summary of a verified target listed in a repository's TUF `targets.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSummary {
+    /// Target path inside the repository (e.g. `"packages/org.example.app-1.0.0.dpk"`).
+    pub name: String,
+    /// Expected artifact length in bytes.
+    pub length: u64,
+    /// Lowercase hex SHA-256 digest recorded in verified TUF metadata, if present.
+    pub sha256: Option<String>,
+}
+
+/// Strictly validate that a repository URL uses `https://` or `file://`.
+///
+/// Refuses plaintext `http://` and all other schemes to prevent downgrade attacks.
 ///
 /// # Errors
-/// Returns [`EngineError::Json`] if serialization fails.
-pub fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    // serde_json serializes structs in field order and BTreeMap in sorted key order.
-    Ok(serde_json::to_vec(value)?)
+/// Returns [`EngineError::InvalidRepoConfig`] if the scheme is not `https` or `file`.
+pub fn validate_repo_url(repo_id: &str, url: &Url) -> Result<()> {
+    match url.scheme() {
+        "https" | "file" => Ok(()),
+        other => Err(EngineError::InvalidRepoConfig(format!(
+            "repository '{repo_id}' refused unsafe URL scheme '{other}' (only https:// and file:// are allowed)"
+        ))),
+    }
 }
 
-fn verify_role_signatures<T: Serialize>(
-    role: &str,
-    envelope: &SignedMetadata<T>,
-    keys: &BTreeMap<String, TrustedKey>,
-    policy: &RolePolicy,
-) -> Result<()> {
-    if policy.threshold == 0 {
-        return Err(EngineError::MetadataVerification(format!(
-            "role '{role}' has invalid threshold 0"
-        )));
-    }
-    let payload = canonical_json(&envelope.signed)?;
-    let authorized: HashSet<&str> = policy.keyids.iter().map(String::as_str).collect();
-    let mut valid_signers: HashSet<&str> = HashSet::new();
-
-    for sig_entry in &envelope.signatures {
-        if !authorized.contains(sig_entry.keyid.as_str()) {
-            continue;
+/// Map a [`tough::error::Error`] into a typed [`EngineError`].
+fn map_tough_error(err: &tough::error::Error) -> EngineError {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("hash") || lower.contains("digest") {
+        EngineError::DigestMismatch {
+            target: "tuf-target".into(),
+            expected: "verified-hash".into(),
+            actual: msg,
         }
-        let Some(key_def) = keys.get(&sig_entry.keyid) else {
-            continue;
-        };
-        if key_def.keytype != "ed25519" {
-            return Err(EngineError::InvalidSignature(format!(
-                "unsupported keytype '{}' for key {}",
-                key_def.keytype, sig_entry.keyid
-            )));
+    } else if lower.contains("expired") {
+        EngineError::MetadataExpired {
+            role: "tuf".into(),
+            expires: msg,
         }
-        let key_bytes: [u8; 32] = hex::decode(&key_def.keyval)
-            .ok()
-            .and_then(|v| v.try_into().ok())
-            .ok_or_else(|| {
-                EngineError::InvalidSignature(format!(
-                    "invalid public key hex for {}",
-                    sig_entry.keyid
-                ))
-            })?;
-        if ed25519_key_id(&key_bytes) != sig_entry.keyid {
-            return Err(EngineError::InvalidSignature(format!(
-                "keyid mismatch for key {}",
-                sig_entry.keyid
-            )));
+    } else if lower.contains("signature") || lower.contains("threshold") {
+        EngineError::InvalidSignature(msg)
+    } else if lower.contains("rollback")
+        || lower.contains("older")
+        || (lower.contains("version") && lower.contains("less than"))
+    {
+        EngineError::MetadataRollback {
+            role: "tuf".into(),
+            trusted: 0,
+            got: 0,
         }
-        let verifying_key = VerifyingKey::from_bytes(&key_bytes).map_err(|e| {
-            EngineError::InvalidSignature(format!("invalid ed25519 key {}: {e}", sig_entry.keyid))
-        })?;
-        let sig_bytes: [u8; 64] = hex::decode(&sig_entry.sig)
-            .ok()
-            .and_then(|v| v.try_into().ok())
-            .ok_or_else(|| {
-                EngineError::InvalidSignature(format!(
-                    "invalid signature hex for {}",
-                    sig_entry.keyid
-                ))
-            })?;
-        let signature = Signature::from_bytes(&sig_bytes);
-        verifying_key.verify(&payload, &signature).map_err(|e| {
-            EngineError::InvalidSignature(format!(
-                "signature verification failed for role '{role}' key {}: {e}",
-                sig_entry.keyid
-            ))
-        })?;
-        valid_signers.insert(sig_entry.keyid.as_str());
+    } else {
+        EngineError::MetadataVerification(msg)
     }
-
-    if valid_signers.len() < policy.threshold {
-        return Err(EngineError::InvalidSignature(format!(
-            "role '{role}' requires {} valid signatures, got {}",
-            policy.threshold,
-            valid_signers.len()
-        )));
-    }
-    Ok(())
 }
 
-/// Verify root metadata against a previously trusted root (or pinned bootstrap root).
-///
-/// Enforces:
-/// - Signature threshold from the trusted root's `"root"` role.
-/// - Self-signature threshold from the incoming root's `"root"` role.
-/// - Monotonic version (rejects rollback below `trusted.version`).
-/// - Expiration relative to `now`.
-///
-/// # Errors
-/// Returns an error on invalid signatures, untrusted keys, rollback, or expiration.
-pub fn verify_root(
-    trusted: &RootMetadata,
-    incoming: &SignedMetadata<RootMetadata>,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let trusted_policy = trusted.roles.get("root").ok_or_else(|| {
-        EngineError::MetadataVerification("trusted root missing 'root' role".into())
-    })?;
-    let incoming_policy = incoming.signed.roles.get("root").ok_or_else(|| {
-        EngineError::MetadataVerification("incoming root missing 'root' role".into())
-    })?;
-
-    verify_role_signatures("root", incoming, &trusted.keys, trusted_policy)?;
-    verify_role_signatures("root", incoming, &incoming.signed.keys, incoming_policy)?;
-
-    if incoming.signed.version < trusted.version {
-        return Err(EngineError::MetadataRollback {
-            role: "root".into(),
-            trusted: trusted.version,
-            got: incoming.signed.version,
-        });
-    }
-    if incoming.signed.expires <= now {
-        return Err(EngineError::MetadataExpired {
-            role: "root".into(),
-            expires: incoming.signed.expires.to_rfc3339(),
-        });
-    }
-    Ok(())
+/// A TUF repository verified by [`tough`] with safe expiration, rollback, and hash enforcement.
+#[derive(Debug)]
+pub struct VerifiedRepository {
+    repo: Repository,
+    metadata_base_url: Url,
+    targets_base_url: Url,
 }
 
-/// Verify targets metadata against a verified root and optional previously trusted version.
-///
-/// # Errors
-/// Returns an error on invalid signatures, untrusted keys, rollback, or expiration.
-pub fn verify_targets(
-    root: &RootMetadata,
-    min_version: Option<u64>,
-    incoming: &SignedMetadata<TargetsMetadata>,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let policy = root.roles.get("targets").ok_or_else(|| {
-        EngineError::MetadataVerification("trusted root missing 'targets' role".into())
-    })?;
-    verify_role_signatures("targets", incoming, &root.keys, policy)?;
-
-    if let Some(trusted_version) = min_version {
-        if incoming.signed.version < trusted_version {
-            return Err(EngineError::MetadataRollback {
-                role: "targets".into(),
-                trusted: trusted_version,
-                got: incoming.signed.version,
-            });
-        }
-    }
-    if incoming.signed.expires <= now {
-        return Err(EngineError::MetadataExpired {
-            role: "targets".into(),
-            expires: incoming.signed.expires.to_rfc3339(),
-        });
-    }
-    Ok(())
-}
-
-/// Abstraction for fetching raw target bytes from a repository.
-///
-/// Implementations may wrap `reqwest`/`rustls` or local file repositories.
-pub trait ArtifactFetcher {
-    /// Fetch raw bytes for `target_path`, refusing payloads larger than `max_bytes`.
+impl VerifiedRepository {
+    /// Load and verify a TUF repository asynchronously.
+    ///
+    /// Both `metadata_base_url` and `targets_base_url` must use `https://` or `file://`.
+    /// `datastore` MUST be repository-specific (e.g. `<root>/.depot/trust/<repo_id>/`)
+    /// so rollback/version state is never mixed across repositories.
     ///
     /// # Errors
-    /// Returns [`EngineError::FetchFailed`] or [`EngineError::ArtifactTooLarge`].
-    fn fetch(&self, target_path: &str, max_bytes: u64) -> Result<Vec<u8>>;
-}
+    /// Returns an error if URL schemes are disallowed, the pinned root is invalid,
+    /// signatures fail verification, metadata is expired, or a rollback/freeze is detected.
+    pub async fn load_async(
+        repo_id: &str,
+        metadata_base_url: Url,
+        targets_base_url: Url,
+        trusted_root_bytes: &[u8],
+        datastore: &Path,
+    ) -> Result<Self> {
+        validate_repo_url(repo_id, &metadata_base_url)?;
+        validate_repo_url(repo_id, &targets_base_url)?;
+        if metadata_base_url.scheme() != targets_base_url.scheme() {
+            return Err(EngineError::InvalidRepoConfig(format!(
+                "repository '{repo_id}' metadata ({}) and targets ({}) URL schemes must match",
+                metadata_base_url.scheme(),
+                targets_base_url.scheme()
+            )));
+        }
 
-/// Fetch an artifact and strictly verify its size and SHA-256 digest against [`TargetsMetadata`].
-///
-/// # Errors
-/// Returns an error if the target is not present in metadata, lacks a `sha256` hash,
-/// exceeds `max_bytes` or `target.length`, fails to fetch, or fails SHA-256 verification.
-pub fn fetch_verified_target(
-    targets: &TargetsMetadata,
-    fetcher: &dyn ArtifactFetcher,
-    target_path: &str,
-    max_bytes: u64,
-) -> Result<Vec<u8>> {
-    let info = targets.targets.get(target_path).ok_or_else(|| {
-        EngineError::MetadataVerification(format!(
-            "target '{target_path}' not listed in verified targets metadata"
-        ))
-    })?;
-    let expected_sha256 = info.hashes.get("sha256").ok_or_else(|| {
-        EngineError::MetadataVerification(format!(
-            "target '{target_path}' missing required sha256 hash"
-        ))
-    })?;
-    if info.length > max_bytes {
-        return Err(EngineError::ArtifactTooLarge {
-            target: target_path.to_string(),
-            size: info.length,
-            limit: max_bytes,
-        });
+        std::fs::create_dir_all(datastore).map_err(|e| EngineError::io(datastore, e))?;
+
+        let repo = match metadata_base_url.scheme() {
+            "file" => RepositoryLoader::new(
+                &trusted_root_bytes,
+                metadata_base_url.clone(),
+                targets_base_url.clone(),
+            )
+            .transport(FilesystemTransport)
+            .datastore(datastore)
+            .expiration_enforcement(ExpirationEnforcement::Safe)
+            .load()
+            .await
+            .map_err(|e| map_tough_error(&e))?,
+            "https" => {
+                let http_transport = HttpTransportBuilder::new().build();
+                RepositoryLoader::new(
+                    &trusted_root_bytes,
+                    metadata_base_url.clone(),
+                    targets_base_url.clone(),
+                )
+                .transport(http_transport)
+                .datastore(datastore)
+                .expiration_enforcement(ExpirationEnforcement::Safe)
+                .load()
+                .await
+                .map_err(|e| map_tough_error(&e))?
+            }
+            other => {
+                return Err(EngineError::InvalidRepoConfig(format!(
+                    "unsupported transport scheme '{other}'"
+                )));
+            }
+        };
+
+        Ok(Self {
+            repo,
+            metadata_base_url,
+            targets_base_url,
+        })
     }
-    let bytes = fetcher.fetch(target_path, info.length.min(max_bytes))?;
-    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if actual_len != info.length {
-        return Err(EngineError::MetadataVerification(format!(
-            "length mismatch for '{target_path}': expected {}, got {actual_len}",
-            info.length
-        )));
+
+    /// Synchronous convenience wrapper around [`Self::load_async`].
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::load_async`], or if a Tokio runtime cannot be built.
+    pub fn load_blocking(
+        repo_id: &str,
+        metadata_base_url: Url,
+        targets_base_url: Url,
+        trusted_root_bytes: &[u8],
+        datastore: &Path,
+    ) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| EngineError::MetadataVerification(format!("tokio runtime init: {e}")))?;
+        rt.block_on(Self::load_async(
+            repo_id,
+            metadata_base_url,
+            targets_base_url,
+            trusted_root_bytes,
+            datastore,
+        ))
     }
-    verify_sha256(target_path, &bytes, expected_sha256)?;
-    Ok(bytes)
+
+    /// Verified metadata base URL.
+    #[must_use]
+    pub const fn metadata_base_url(&self) -> &Url {
+        &self.metadata_base_url
+    }
+
+    /// Verified targets base URL.
+    #[must_use]
+    pub const fn targets_base_url(&self) -> &Url {
+        &self.targets_base_url
+    }
+
+    /// Verified `root.json` version number.
+    #[must_use]
+    pub fn root_version(&self) -> u64 {
+        self.repo.root().signed.version.get()
+    }
+
+    /// Verified `timestamp.json` version number.
+    #[must_use]
+    pub fn timestamp_version(&self) -> u64 {
+        self.repo.timestamp().signed.version.get()
+    }
+
+    /// Verified `snapshot.json` version number.
+    #[must_use]
+    pub fn snapshot_version(&self) -> u64 {
+        self.repo.snapshot().signed.version.get()
+    }
+
+    /// Verified `targets.json` version number.
+    #[must_use]
+    pub fn targets_version(&self) -> u64 {
+        self.repo.targets().signed.version.get()
+    }
+
+    /// List all targets authenticated by the verified TUF metadata.
+    #[must_use]
+    pub fn targets(&self) -> Vec<TargetSummary> {
+        self.repo
+            .all_targets()
+            .map(|(name, target)| TargetSummary {
+                name: name.raw().to_string(),
+                length: target.length,
+                sha256: Some(hex::encode(&target.hashes.sha256)),
+            })
+            .collect()
+    }
+
+    /// Download and verify a target's bytes asynchronously with a hard `max_bytes` cap.
+    ///
+    /// `tough` automatically verifies the artifact's length and cryptographic hashes
+    /// against the verified `targets.json`.
+    ///
+    /// # Errors
+    /// Returns an error if the target is missing, exceeds `max_bytes`, fails to fetch,
+    /// or fails length/hash verification.
+    pub async fn read_target_bytes_async(
+        &self,
+        target_path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        let target_name = TargetName::new(target_path)
+            .map_err(|e| EngineError::MetadataVerification(format!("invalid target name: {e}")))?;
+
+        let summary = self
+            .repo
+            .all_targets()
+            .find(|(n, _)| n.raw() == target_path)
+            .map(|(_, t)| t.length)
+            .ok_or_else(|| {
+                EngineError::MetadataVerification(format!(
+                    "target '{target_path}' not listed in verified targets metadata"
+                ))
+            })?;
+
+        if summary > max_bytes {
+            return Err(EngineError::ArtifactTooLarge {
+                target: target_path.to_string(),
+                size: summary,
+                limit: max_bytes,
+            });
+        }
+
+        let Some(mut stream) = self
+            .repo
+            .read_target(&target_name)
+            .await
+            .map_err(|e| map_tough_error(&e))?
+        else {
+            return Err(EngineError::FetchFailed {
+                target: target_path.to_string(),
+                reason: "target missing from repository".into(),
+            });
+        };
+
+        let mut buf = Vec::with_capacity(usize::try_from(summary).unwrap_or(0));
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| map_tough_error(&e))?;
+            let new_len = u64::try_from(buf.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            if new_len > max_bytes {
+                return Err(EngineError::ArtifactTooLarge {
+                    target: target_path.to_string(),
+                    size: new_len,
+                    limit: max_bytes,
+                });
+            }
+            buf.extend_from_slice(&bytes);
+        }
+
+        Ok(buf)
+    }
+
+    /// Synchronous convenience wrapper around [`Self::read_target_bytes_async`].
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::read_target_bytes_async`].
+    pub fn read_target_bytes_blocking(&self, target_path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| EngineError::MetadataVerification(format!("tokio runtime init: {e}")))?;
+        rt.block_on(self.read_target_bytes_async(target_path, max_bytes))
+    }
 }

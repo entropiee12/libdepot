@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Isolated filesystem transactions with staging, exclusive file ownership,
-//! configuration preservation, and interrupted-transaction rollback/recovery.
+//! hold enforcement, configuration preservation precedence, and rollback recovery.
 //!
 //! Every transaction operates strictly inside an explicitly configured `root`
 //! directory (safe for tests and isolated installs; never assumes `/`).
@@ -29,8 +29,8 @@ pub struct PackageFileEntry {
     pub contents: Vec<u8>,
     /// Whether this file is declared as a configuration file in the manifest.
     pub is_config: bool,
-    /// Package-declared preservation policy (defaults to [`ConfigPolicy::Preserve`]).
-    pub config_policy: ConfigPolicy,
+    /// Package-declared preservation policy (`None` defaults to [`ConfigPolicy::Preserve`]).
+    pub config_policy: Option<ConfigPolicy>,
 }
 
 /// Package payload submitted to [`TransactionManager::install`] or [`TransactionManager::upgrade`].
@@ -96,6 +96,7 @@ impl TransactionManager {
         fs::create_dir_all(state_dir.join("staging"))
             .map_err(|e| EngineError::io(&state_dir, e))?;
         fs::create_dir_all(state_dir.join("backup")).map_err(|e| EngineError::io(&state_dir, e))?;
+        fs::create_dir_all(state_dir.join("trust")).map_err(|e| EngineError::io(&state_dir, e))?;
         let db = PackageDb::open(&state_dir.join("state.db"))?;
         Ok(Self {
             root,
@@ -114,6 +115,18 @@ impl TransactionManager {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Return the state directory (`<root>/.depot`).
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Return the repository-specific TUF trust datastore directory.
+    #[must_use]
+    pub fn repo_datastore_dir(&self, repo_id: &str) -> PathBuf {
+        self.state_dir.join("trust").join(repo_id)
     }
 
     /// Validate and normalize a relative target path so it cannot escape `self.root`.
@@ -152,6 +165,33 @@ impl TransactionManager {
         format!("{}-{}-{nanos}", kind.as_str(), package_id.replace('.', "_"))
     }
 
+    fn check_not_held(&self, package_id: &str) -> Result<()> {
+        if let Some(hold) = self.db.get_hold(package_id)? {
+            return Err(EngineError::PackageHeld {
+                package_id: hold.package_id,
+                reason: hold.reason,
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolve effective config policy using strict precedence:
+    /// explicit user setting (call override OR persisted DB preference) > package default > `Preserve`.
+    fn effective_config_policy(
+        &self,
+        package_id: &str,
+        rel_path: &str,
+        call_override: Option<ConfigPolicy>,
+        package_default: Option<ConfigPolicy>,
+    ) -> Result<ConfigPolicy> {
+        let user_pref = if call_override.is_some() {
+            call_override
+        } else {
+            self.db.get_config_pref(package_id, rel_path)?
+        };
+        Ok(ConfigPolicy::resolve(user_pref, package_default))
+    }
+
     /// Install a new package. Fails if already installed or if any file conflicts with another owner.
     ///
     /// # Errors
@@ -168,10 +208,11 @@ impl TransactionManager {
         self.apply_package(TransactionKind::Install, payload, None)
     }
 
-    /// Upgrade an already-installed package, honoring configuration preservation policies.
+    /// Upgrade an already-installed package, honoring holds and configuration preservation precedence.
     ///
     /// # Errors
     /// Returns [`EngineError::PackageState`] if the package is not installed,
+    /// [`EngineError::PackageHeld`] if the package is held,
     /// [`EngineError::OwnershipConflict`] if a new file collides with another package,
     /// or filesystem/DB errors.
     pub fn upgrade(
@@ -179,6 +220,7 @@ impl TransactionManager {
         payload: &PackagePayload,
         config_override: Option<ConfigPolicy>,
     ) -> Result<TransactionSummary> {
+        self.check_not_held(&payload.id)?;
         let existing = self.db.get_package(&payload.id)?.ok_or_else(|| {
             EngineError::PackageState(format!(
                 "package '{}' is not installed; cannot upgrade",
@@ -210,16 +252,20 @@ impl TransactionManager {
                         requester: payload.id.clone(),
                     });
                 }
-            } else if target.exists()
-                && !(entry.is_config && entry.config_policy == ConfigPolicy::Preserve)
-            {
-                // Refuse to overwrite an untracked non-config file on disk.
-                // Existing config files preserved from a prior removal are adopted safely.
-                return Err(EngineError::OwnershipConflict {
-                    path: entry.rel_path.clone(),
-                    owner: "<untracked>".into(),
-                    requester: payload.id.clone(),
-                });
+            } else if target.exists() {
+                let effective = self.effective_config_policy(
+                    &payload.id,
+                    &entry.rel_path,
+                    None,
+                    entry.config_policy,
+                )?;
+                if !(entry.is_config && effective == ConfigPolicy::Preserve) {
+                    return Err(EngineError::OwnershipConflict {
+                        path: entry.rel_path.clone(),
+                        owner: "<untracked>".into(),
+                        requester: payload.id.clone(),
+                    });
+                }
             }
         }
         Ok(seen)
@@ -249,9 +295,14 @@ impl TransactionManager {
             }
 
             let effective_policy = if entry.is_config {
-                config_override.unwrap_or(entry.config_policy)
+                self.effective_config_policy(
+                    &payload.id,
+                    &entry.rel_path,
+                    config_override,
+                    entry.config_policy,
+                )?
             } else {
-                entry.config_policy
+                ConfigPolicy::Preserve
             };
 
             let should_preserve =
@@ -354,7 +405,12 @@ impl TransactionManager {
         for old_file in &obsolete_paths {
             let target = self.root.join(&old_file.path);
             let backup = backup_dir.join(&old_file.path);
-            let effective_policy = config_override.unwrap_or(old_file.config_policy);
+            let effective_policy = self.effective_config_policy(
+                &payload.id,
+                &old_file.path,
+                config_override,
+                Some(old_file.config_policy),
+            )?;
             if target.exists() {
                 if old_file.is_config && effective_policy == ConfigPolicy::Preserve {
                     preserved_configs.push(old_file.path.clone());
@@ -394,16 +450,18 @@ impl TransactionManager {
         })
     }
 
-    /// Remove an installed package, preserving configuration files by default.
+    /// Remove an installed package, honoring holds and configuration preservation precedence.
     ///
     /// # Errors
     /// Returns [`EngineError::PackageState`] if the package is not installed,
+    /// [`EngineError::PackageHeld`] if the package is held,
     /// or filesystem/DB errors.
     pub fn remove(
         &mut self,
         package_id: &str,
         config_override: Option<ConfigPolicy>,
     ) -> Result<TransactionSummary> {
+        self.check_not_held(package_id)?;
         let pkg = self.db.get_package(package_id)?.ok_or_else(|| {
             EngineError::PackageState(format!("package '{package_id}' is not installed"))
         })?;
@@ -441,7 +499,12 @@ impl TransactionManager {
             let target = self.root.join(&f.path);
             let backup = backup_dir.join(&f.path);
             let effective_policy = if f.is_config {
-                config_override.unwrap_or(f.config_policy)
+                self.effective_config_policy(
+                    package_id,
+                    &f.path,
+                    config_override,
+                    Some(f.config_policy),
+                )?
             } else {
                 ConfigPolicy::Remove
             };

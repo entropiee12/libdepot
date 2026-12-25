@@ -8,9 +8,9 @@ repository.workspace = true
 description = "Core package-format re-exports and wrappers for libdepot, backed by depot-format."
 
 [dependencies]
-# Pinned to entropiee12/depot-format PR #1 (`feat/initial-format-impl`).
+# Pinned to entropiee12/depot-format PR #1 (`feat/initial-format-impl`, Phase 2).
 # Merge order: depot-format PR #1 -> update rev if squashed -> libdepot PR.
-depot-format = { git = "https://github.com/entropiee12/depot-format.git", rev = "810b8ad0e18329a4a3ad3835ce4e7d93292f0ce2" }
+depot-format = { git = "https://github.com/entropiee12/depot-format.git", rev = "8af153d14bb580f3fe7959a23eded9732023a4c4" }
 
 [dev-dependencies]
 tar = "0.4"

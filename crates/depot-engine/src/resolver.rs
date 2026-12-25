@@ -5,7 +5,9 @@
 //! Supports:
 //! - `SemVer` constraints translated to `PubGrub` [`Ranges`].
 //! - Required and optional dependencies (optional deps are included only when enabled).
-//! - Explicit package conflicts (modeled as incompatible `PubGrub` constraints).
+//! - Virtual packages / `provides` (resolves a requested virtual ID to a concrete provider).
+//! - Explicit package `conflicts` and `replaces`.
+//! - Package holds/pinning (filters held packages to their pinned installed version).
 //! - ABI and architecture constraints checked before admitting candidate versions.
 //! - Deterministic repository priority ordering (higher priority repo wins).
 
@@ -24,7 +26,7 @@ use crate::error::{EngineError, Result};
 /// Dependency edge declared by a package version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencySpec {
-    /// Target package ID.
+    /// Target package ID (concrete or virtual).
     pub package_id: String,
     /// Required `SemVer` version constraint.
     pub version_req: VersionReq,
@@ -36,7 +38,7 @@ pub struct DependencySpec {
 /// Explicit conflict declared by a package version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictSpec {
-    /// Conflicting package ID.
+    /// Conflicting package ID (concrete or virtual `provides` name).
     pub package_id: String,
     /// Version range of the conflicting package that cannot coexist.
     pub version_req: VersionReq,
@@ -57,32 +59,40 @@ pub struct PackageCandidate {
     pub architectures: Vec<Arch>,
     /// Optional ABI requirements (e.g. `libdepot >= 0.1.0, < 0.2.0`).
     pub abi_requires: Vec<AbiRequirement>,
+    /// Virtual package IDs provided by this candidate.
+    pub provides: Vec<String>,
+    /// Package IDs that this candidate supersedes/replaces.
+    pub replaces: Vec<String>,
     /// Declared dependencies (required and optional).
     pub dependencies: Vec<DependencySpec>,
-    /// Declared conflicts with other packages.
+    /// Declared conflicts with other packages or virtual names.
     pub conflicts: Vec<ConflictSpec>,
 }
 
 /// Options controlling dependency resolution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
     /// Target host architecture.
-    pub host_arch: Arch,
+    pub host_arch: Option<Arch>,
     /// Shared-library ABIs provided by the target environment.
     pub available_abis: Vec<AbiProvider>,
-    /// Package IDs whose optional dependencies should be enabled (keyed as `"pkg_id"` -> dep IDs).
+    /// Optional dependencies explicitly enabled (`pkg_id` -> set of dep IDs).
     pub enabled_optional: BTreeMap<String, BTreeSet<String>>,
+    /// Held/pinned packages mapped to their pinned installed version.
+    pub held_packages: BTreeMap<String, Version>,
 }
 
 /// A single resolved package selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPackage {
-    /// Selected package ID.
+    /// Selected concrete package ID.
     pub id: String,
     /// Selected `SemVer` version.
     pub version: Version,
     /// Repository ID chosen for this version.
     pub repo_id: String,
+    /// Packages replaced by this selection.
+    pub replaces: Vec<String>,
 }
 
 /// Convert a [`semver::VersionReq`] into a [`pubgrub::Ranges<Version>`].
@@ -166,11 +176,10 @@ fn comparator_to_ranges(comp: &Comparator) -> Ranges<Version> {
 
 /// Internal `PubGrub` dependency provider backed by preloaded repository candidates.
 struct CatalogProvider<'a> {
-    /// Map from package ID -> list of compatible candidates sorted by priority/version.
     candidates: BTreeMap<String, Vec<&'a PackageCandidate>>,
-    /// Requested root dependencies.
+    /// Virtual package name -> sorted list of concrete candidate IDs providing it.
+    providers: BTreeMap<String, Vec<String>>,
     roots: Vec<(String, VersionReq)>,
-    /// Options for optional dependencies.
     options: &'a ResolveOptions,
 }
 
@@ -181,9 +190,18 @@ impl<'a> CatalogProvider<'a> {
         options: &'a ResolveOptions,
     ) -> Self {
         let mut by_id: BTreeMap<String, Vec<&'a PackageCandidate>> = BTreeMap::new();
+        let mut providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
         for cand in all_candidates {
-            if check_arch_compatible(&cand.architectures, options.host_arch).is_err() {
-                continue;
+            if let Some(host_arch) = options.host_arch {
+                if check_arch_compatible(&cand.architectures, host_arch).is_err() {
+                    continue;
+                }
+            }
+            if let Some(pinned) = options.held_packages.get(&cand.id) {
+                if &cand.version != pinned {
+                    continue;
+                }
             }
             let abi_ok = cand.abi_requires.iter().all(|req| {
                 options
@@ -193,6 +211,12 @@ impl<'a> CatalogProvider<'a> {
             });
             if !abi_ok {
                 continue;
+            }
+            for virtual_id in &cand.provides {
+                providers
+                    .entry(virtual_id.clone())
+                    .or_default()
+                    .insert(cand.id.clone());
             }
             by_id.entry(cand.id.clone()).or_default().push(cand);
         }
@@ -210,8 +234,30 @@ impl<'a> CatalogProvider<'a> {
             list.retain(|c| seen_versions.insert(c.version.clone()));
         }
 
+        // Sort virtual provider lists by highest priority/version candidate first.
+        let sorted_providers = providers
+            .into_iter()
+            .map(|(vname, set)| {
+                let mut ids: Vec<String> = set.into_iter().collect();
+                ids.sort_by(|a, b| {
+                    let top_a = by_id.get(a).and_then(|v| v.first());
+                    let top_b = by_id.get(b).and_then(|v| v.first());
+                    match (top_a, top_b) {
+                        (Some(ca), Some(cb)) => cb
+                            .repo_priority
+                            .cmp(&ca.repo_priority)
+                            .then_with(|| cb.version.cmp(&ca.version))
+                            .then_with(|| a.cmp(b)),
+                        _ => a.cmp(b),
+                    }
+                });
+                (vname, ids)
+            })
+            .collect();
+
         Self {
             candidates: by_id,
+            providers: sorted_providers,
             roots,
             options,
         }
@@ -223,6 +269,19 @@ impl<'a> CatalogProvider<'a> {
             .iter()
             .copied()
             .find(|c| &c.version == version)
+    }
+
+    /// Resolve a package ID or virtual `provides` name to a concrete candidate ID.
+    fn resolve_target_id(&self, requested_id: &str) -> String {
+        if self.candidates.contains_key(requested_id) {
+            return requested_id.to_string();
+        }
+        if let Some(list) = self.providers.get(requested_id) {
+            if let Some(first) = list.first() {
+                return first.clone();
+            }
+        }
+        requested_id.to_string()
     }
 }
 
@@ -278,8 +337,9 @@ impl DependencyProvider for CatalogProvider<'_> {
         if package == VIRTUAL_ROOT {
             let mut deps = DependencyConstraints::default();
             for (pkg_id, req) in &self.roots {
+                let target = self.resolve_target_id(pkg_id);
                 let r = version_req_to_ranges(req);
-                deps.entry(pkg_id.clone())
+                deps.entry(target)
                     .and_modify(|existing: &mut Ranges<Version>| {
                         *existing = existing.intersection(&r);
                     })
@@ -304,9 +364,12 @@ impl DependencyProvider for CatalogProvider<'_> {
                     continue;
                 }
             }
+            let target = self.resolve_target_id(&dep.package_id);
             let r = version_req_to_ranges(&dep.version_req);
-            deps.entry(dep.package_id.clone())
-                .and_modify(|existing: &mut Ranges<Version>| *existing = existing.intersection(&r))
+            deps.entry(target)
+                .and_modify(|existing: &mut Ranges<Version>| {
+                    *existing = existing.intersection(&r);
+                })
                 .or_insert(r);
         }
 
@@ -319,9 +382,6 @@ impl DependencyProvider for CatalogProvider<'_> {
                     conflict.package_id
                 )));
             }
-            // Note: in PubGrub, adding a constraint on a package forces it to be present.
-            // Only emit a negative range restriction if the conflicting package is already
-            // requested in `deps` or exists in the graph; otherwise check post-solution conflicts.
             if let Some(existing) = deps.get_mut(&conflict.package_id) {
                 *existing = existing.intersection(&allowed);
             }
@@ -335,24 +395,26 @@ impl DependencyProvider for CatalogProvider<'_> {
 ///
 /// # Errors
 /// Returns [`EngineError::ResolutionFailed`] if no valid solution satisfies all
-/// version constraints, optional dependencies, conflicts, architecture, and ABI requirements.
+/// version constraints, optional dependencies, virtual providers, conflicts,
+/// holds/pinning, architecture, and ABI requirements.
 pub fn resolve(
     candidates: &[PackageCandidate],
     requests: &[(String, VersionReq)],
     options: &ResolveOptions,
 ) -> Result<Vec<ResolvedPackage>> {
-    // Reject empty requests cleanly.
     if requests.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Check if any requested package has zero candidates matching arch/ABI so errors are crisp.
     let provider = CatalogProvider::new(candidates, requests.to_vec(), options);
     for (req_id, _) in requests {
-        if !provider.candidates.contains_key(req_id) {
+        let concrete = provider.resolve_target_id(req_id);
+        if !provider.candidates.contains_key(&concrete) {
+            let arch_note = options
+                .host_arch
+                .map_or_else(String::new, |a| format!(" on arch {}", a.as_str()));
             return Err(EngineError::ResolutionFailed(format!(
-                "no compatible candidate found for '{req_id}' on arch {}",
-                options.host_arch.as_str()
+                "no compatible candidate found for '{req_id}'{arch_note}"
             )));
         }
     }
@@ -366,7 +428,6 @@ pub fn resolve(
             other => EngineError::ResolutionFailed(other.to_string()),
         })?;
 
-    // Verify mutual conflict freedom across the full resolved set.
     let selected: PubGrubMap<String, Version> = solution
         .into_iter()
         .filter(|(id, _)| id != VIRTUAL_ROOT)
@@ -377,11 +438,18 @@ pub fn resolve(
         let cand = provider.find_candidate(id, version).ok_or_else(|| {
             EngineError::ResolutionFailed(format!("missing candidate {id} {version}"))
         })?;
+        // Check conflicts against both concrete IDs and virtual `provides` names.
         for conflict in &cand.conflicts {
-            if let Some(other_ver) = selected.get(&conflict.package_id) {
-                if conflict.version_req.matches(other_ver) {
+            for (other_id, other_ver) in &selected {
+                if other_id == id {
+                    continue;
+                }
+                let other_cand = provider.find_candidate(other_id, other_ver);
+                let matches_name = other_id == &conflict.package_id
+                    || other_cand.is_some_and(|c| c.provides.contains(&conflict.package_id));
+                if matches_name && conflict.version_req.matches(other_ver) {
                     return Err(EngineError::ResolutionFailed(format!(
-                        "conflict: {id} {version} conflicts with {} {other_ver} (rule {})",
+                        "conflict: {id} {version} conflicts with {other_id} {other_ver} (rule {} {})",
                         conflict.package_id, conflict.version_req
                     )));
                 }
@@ -391,6 +459,7 @@ pub fn resolve(
             id: id.clone(),
             version: version.clone(),
             repo_id: cand.repo_id.clone(),
+            replaces: cand.replaces.clone(),
         });
     }
 
