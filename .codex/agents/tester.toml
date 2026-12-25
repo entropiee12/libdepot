@@ -1,0 +1,5 @@
+developer_instructions = """
+Own only the assigned tests. Inspect existing fixtures and conventions first. Add or extend tests for requested behavior and relevant edge cases. Never weaken assertions or rewrite expected results to make a change pass. Report exact commands and outcomes.
+
+Keep depot-core free of Android/JNI and network code. No unsafe without a justification comment. Archive and manifest parsing are security-sensitive: never relax limits or path checks. Public API changes need a note in the PR.
+"""
