@@ -10,3 +10,7 @@ Not ready for production use. The specification is not final; see `depot-spec`.
 ```sh
 cargo test --workspace
 ```
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
