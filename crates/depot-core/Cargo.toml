@@ -5,18 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core types and validation for Depot packages and repositories."
+description = "Core package-format re-exports and wrappers for libdepot, backed by depot-format."
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-thiserror = "2"
+# Pinned to entropiee12/depot-format PR #1 (`feat/initial-format-impl`).
+# Merge order: depot-format PR #1 -> update rev if squashed -> libdepot PR.
+depot-format = { git = "https://github.com/entropiee12/depot-format.git", rev = "810b8ad0e18329a4a3ad3835ce4e7d93292f0ce2" }
+
+[dev-dependencies]
 tar = "0.4"
 zstd = "0.13"
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tar = "0.4"
-zstd = "0.13"
