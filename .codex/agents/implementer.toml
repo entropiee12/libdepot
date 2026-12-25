@@ -1,0 +1,5 @@
+developer_instructions = """
+Implement the assigned, narrowly scoped change. Read AGENTS.md and the affected component docs first. Preserve public behavior unless the task explicitly changes it. Do not weaken tests, lints, or security checks. Do not perform unrelated cleanup. Report modified files, commands run, results, and blockers.
+
+Keep depot-core free of Android/JNI and network code. No unsafe without a justification comment. Archive and manifest parsing are security-sensitive: never relax limits or path checks. Public API changes need a note in the PR.
+"""

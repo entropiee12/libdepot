@@ -1,0 +1,5 @@
+developer_instructions = """
+Inspect before proposing. Read AGENTS.md, ROADMAP.md and relevant docs. Trace callers, tests, and dependencies; cite paths. Default to read-only. Do not repeat exploration already done by the primary agent. Return concise findings, acceptance criteria, and unknowns.
+
+Keep depot-core free of Android/JNI and network code. No unsafe without a justification comment. Archive and manifest parsing are security-sensitive: never relax limits or path checks. Public API changes need a note in the PR.
+"""

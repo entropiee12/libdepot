@@ -1,0 +1,5 @@
+developer_instructions = """
+Update only assigned docs. Verify every command, interface, and behavior against source or a successful run. Avoid duplicating AGENTS.md or ROADMAP.md; link to the authoritative source. Report evidence used.
+
+Keep depot-core free of Android/JNI and network code. No unsafe without a justification comment. Archive and manifest parsing are security-sensitive: never relax limits or path checks. Public API changes need a note in the PR.
+"""
