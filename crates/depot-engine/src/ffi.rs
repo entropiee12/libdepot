@@ -8,12 +8,18 @@
 //! serializable façade that `depot-cli` and frontend bridges call directly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
-use crate::abi::Arch;
+use crate::abi::{AbiProvider, Arch};
 use crate::db::{ConfigPolicy, InstalledPackage, PackageHold};
-use crate::error::Result;
+use crate::error::{EngineError, Result};
+use crate::resolver::{resolve, PackageCandidate, ResolveOptions, ResolvedPackage};
+use crate::trust::{TargetSummary, VerifiedRepository};
 use crate::tx::{PackagePayload, TransactionManager, TransactionSummary};
 
 /// Engine ABI version exported to frontends (e.g. `depot.apk` and `depot-cli`).
@@ -39,9 +45,13 @@ pub struct PackageSummaryDto {
 }
 
 /// Safe, panic-free façade handle wrapping a [`TransactionManager`] for frontends.
+///
+/// Includes a cooperative cancellation flag (`Arc<AtomicBool>`) that callers can
+/// share across threads (e.g. Android UI cancelling a background sync or install).
 pub struct EngineHandle {
     tx: TransactionManager,
     host_arch: Arch,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
@@ -51,7 +61,40 @@ impl EngineHandle {
     /// Returns an error if the isolated root state database cannot be opened.
     pub fn open(root: impl Into<PathBuf>, host_arch: Arch) -> Result<Self> {
         let tx = TransactionManager::open(root)?;
-        Ok(Self { tx, host_arch })
+        Ok(Self {
+            tx,
+            host_arch,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Return a cloneable handle to the cooperative cancellation flag.
+    #[must_use]
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    /// Request cancellation of the next/in-progress cancellable operation.
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Reset the cancellation flag back to `false`.
+    pub fn reset_cancel(&self) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+    }
+
+    /// Return whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        Ok(())
     }
 
     /// Return the configured isolated root directory.
@@ -70,6 +113,30 @@ impl EngineHandle {
     #[must_use]
     pub fn repo_datastore_dir(&self, repo_id: &str) -> PathBuf {
         self.tx.repo_datastore_dir(repo_id)
+    }
+
+    /// Synchronize and verify a TUF repository using [`tough`], returning its verified targets.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Cancelled`] if cancelled, or any TUF verification/transport error.
+    pub fn sync_repo(
+        &self,
+        repo_id: &str,
+        metadata_base_url: Url,
+        targets_base_url: Url,
+        trusted_root_bytes: &[u8],
+    ) -> Result<Vec<TargetSummary>> {
+        self.check_cancelled()?;
+        let datastore = self.repo_datastore_dir(repo_id);
+        let repo = VerifiedRepository::load_blocking(
+            repo_id,
+            metadata_base_url,
+            targets_base_url,
+            trusted_root_bytes,
+            &datastore,
+        )?;
+        self.check_cancelled()?;
+        Ok(repo.targets())
     }
 
     /// List installed packages as JSON-serializable DTOs.
@@ -102,6 +169,28 @@ impl EngineHandle {
             .collect())
     }
 
+    /// Search installed packages by case-insensitive substring match against ID, name,
+    /// primary category, or tags.
+    ///
+    /// # Errors
+    /// Returns an error if reading the SQLite database fails.
+    pub fn search_installed(&self, query: &str) -> Result<Vec<PackageSummaryDto>> {
+        let q = query.trim().to_ascii_lowercase();
+        let all = self.list_installed()?;
+        if q.is_empty() {
+            return Ok(all);
+        }
+        Ok(all
+            .into_iter()
+            .filter(|p| {
+                p.id.to_ascii_lowercase().contains(&q)
+                    || p.name.to_ascii_lowercase().contains(&q)
+                    || p.primary_category.to_ascii_lowercase().contains(&q)
+                    || p.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+            })
+            .collect())
+    }
+
     /// Fetch full installed details for a single package ID.
     ///
     /// # Errors
@@ -110,35 +199,73 @@ impl EngineHandle {
         self.tx.db().get_package(package_id)
     }
 
+    /// Alias for [`Self::get_installed`] for concise frontend calls.
+    ///
+    /// # Errors
+    /// Returns an error if reading the SQLite database fails.
+    pub fn info(&self, package_id: &str) -> Result<Option<InstalledPackage>> {
+        self.get_installed(package_id)
+    }
+
+    /// Generate a dependency resolution plan honoring host architecture, available ABIs,
+    /// and currently held packages in SQLite.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Cancelled`] if cancelled, or [`EngineError::ResolutionFailed`]
+    /// if no valid solution exists.
+    pub fn plan(
+        &self,
+        candidates: &[PackageCandidate],
+        requests: &[(String, VersionReq)],
+        available_abis: Vec<AbiProvider>,
+    ) -> Result<Vec<ResolvedPackage>> {
+        self.check_cancelled()?;
+        let held_raw = self.tx.db().held_installed_versions()?;
+        let mut held_packages = std::collections::BTreeMap::new();
+        for (id, ver_str) in held_raw {
+            held_packages.insert(id, Version::parse(&ver_str)?);
+        }
+        let options = ResolveOptions {
+            host_arch: Some(self.host_arch),
+            available_abis,
+            enabled_optional: std::collections::BTreeMap::new(),
+            held_packages,
+        };
+        resolve(candidates, requests, &options)
+    }
+
     /// Install a package inside the isolated root.
     ///
     /// # Errors
-    /// Returns an error on ownership conflicts, duplicate install, or I/O failure.
+    /// Returns an error if cancelled, on ownership conflicts, duplicate install, or I/O failure.
     pub fn install(&mut self, payload: &PackagePayload) -> Result<TransactionSummary> {
+        self.check_cancelled()?;
         self.tx.install(payload)
     }
 
     /// Upgrade an installed package inside the isolated root.
     ///
     /// # Errors
-    /// Returns an error if held, missing, conflicting, or on I/O failure.
+    /// Returns an error if cancelled, held, missing, conflicting, or on I/O failure.
     pub fn upgrade(
         &mut self,
         payload: &PackagePayload,
         config_override: Option<ConfigPolicy>,
     ) -> Result<TransactionSummary> {
+        self.check_cancelled()?;
         self.tx.upgrade(payload, config_override)
     }
 
     /// Remove an installed package inside the isolated root.
     ///
     /// # Errors
-    /// Returns an error if held, missing, or on I/O failure.
+    /// Returns an error if cancelled, held, missing, or on I/O failure.
     pub fn remove(
         &mut self,
         package_id: &str,
         config_override: Option<ConfigPolicy>,
     ) -> Result<TransactionSummary> {
+        self.check_cancelled()?;
         self.tx.remove(package_id, config_override)
     }
 
@@ -202,8 +329,16 @@ impl EngineHandle {
     /// Run SQLite `PRAGMA integrity_check` on the state database.
     ///
     /// # Errors
-    /// Returns [`crate::error::EngineError::DatabaseIntegrity`] if corrupt.
+    /// Returns [`EngineError::DatabaseIntegrity`] if corrupt.
     pub fn integrity_check(&self) -> Result<()> {
         self.tx.db().integrity_check()
+    }
+
+    /// Return the SQLite schema version (`PRAGMA user_version`).
+    ///
+    /// # Errors
+    /// Returns an error if querying SQLite fails.
+    pub fn schema_version(&self) -> Result<u32> {
+        self.tx.db().schema_version()
     }
 }

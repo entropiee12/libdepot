@@ -161,8 +161,14 @@ impl TransactionManager {
     }
 
     fn new_tx_id(kind: TransactionKind, package_id: &str) -> String {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        format!("{}-{}-{nanos}", kind.as_str(), package_id.replace('.', "_"))
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!(
+            "{}-{}-{nanos}-{seq}",
+            kind.as_str(),
+            package_id.replace('.', "_")
+        )
     }
 
     fn check_not_held(&self, package_id: &str) -> Result<()> {

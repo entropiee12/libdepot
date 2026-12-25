@@ -111,6 +111,10 @@ pub enum EngineError {
     #[error("unsafe target path: {0}")]
     UnsafePath(String),
 
+    /// Operation was cancelled via the engine cancellation token.
+    #[error("operation cancelled")]
+    Cancelled,
+
     /// Transaction state error or recovery failure.
     #[error("transaction error: {0}")]
     Transaction(String),

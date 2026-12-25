@@ -230,6 +230,12 @@ pub struct TransactionRecord {
     pub updated_at: String,
 }
 
+/// Current SQLite schema version tracked via `PRAGMA user_version`.
+pub const SCHEMA_USER_VERSION: u32 = 1;
+
+/// Default SQLite `busy_timeout` in milliseconds for safe concurrent access.
+pub const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+
 /// SQLite-backed state database for Depot.
 pub struct PackageDb {
     conn: Connection,
@@ -237,6 +243,9 @@ pub struct PackageDb {
 
 impl PackageDb {
     /// Open (or create) a SQLite package database at `path` and run schema migrations.
+    ///
+    /// Configures `PRAGMA busy_timeout` and idempotently migrates `PRAGMA user_version`
+    /// to [`SCHEMA_USER_VERSION`].
     ///
     /// # Errors
     /// Returns [`EngineError::Database`] if opening or initializing the database fails.
@@ -258,67 +267,98 @@ impl PackageDb {
         Ok(db)
     }
 
+    /// Return the database's current `PRAGMA user_version`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn schema_version(&self) -> Result<u32> {
+        let v: u32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(v)
+    }
+
     fn init_schema(&self) -> Result<()> {
-        self.conn.execute_batch(
-            r"
-            PRAGMA foreign_keys = ON;
-            PRAGMA journal_mode = WAL;
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
+        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
-            CREATE TABLE IF NOT EXISTS packages (
-                id               TEXT PRIMARY KEY,
-                name             TEXT NOT NULL,
-                version          TEXT NOT NULL,
-                primary_category TEXT NOT NULL,
-                repo_id          TEXT NOT NULL,
-                abi_name         TEXT,
-                abi_version      TEXT,
-                installed_at     TEXT NOT NULL
-            );
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            let _ = self
+                .conn
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
+        }
 
-            CREATE TABLE IF NOT EXISTS package_tags (
-                package_id TEXT NOT NULL,
-                tag        TEXT NOT NULL,
-                PRIMARY KEY (package_id, tag),
-                FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
-            );
+        let current = self.schema_version()?;
+        if current > SCHEMA_USER_VERSION {
+            return Err(EngineError::DatabaseIntegrity(format!(
+                "database schema version {current} is newer than supported {SCHEMA_USER_VERSION}"
+            )));
+        }
+        if current < 1 {
+            self.conn.execute_batch(
+                r"
+                CREATE TABLE IF NOT EXISTS packages (
+                    id               TEXT PRIMARY KEY,
+                    name             TEXT NOT NULL,
+                    version          TEXT NOT NULL,
+                    primary_category TEXT NOT NULL,
+                    repo_id          TEXT NOT NULL,
+                    abi_name         TEXT,
+                    abi_version      TEXT,
+                    installed_at     TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS package_files (
-                path          TEXT PRIMARY KEY,
-                package_id    TEXT NOT NULL,
-                sha256        TEXT NOT NULL,
-                is_config     INTEGER NOT NULL DEFAULT 0,
-                config_policy TEXT NOT NULL DEFAULT 'preserve',
-                FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
-            );
+                CREATE TABLE IF NOT EXISTS package_tags (
+                    package_id TEXT NOT NULL,
+                    tag        TEXT NOT NULL,
+                    PRIMARY KEY (package_id, tag),
+                    FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
+                );
 
-            CREATE TABLE IF NOT EXISTS package_holds (
-                package_id TEXT PRIMARY KEY,
-                reason     TEXT,
-                created_at TEXT NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS package_files (
+                    path          TEXT PRIMARY KEY,
+                    package_id    TEXT NOT NULL,
+                    sha256        TEXT NOT NULL,
+                    is_config     INTEGER NOT NULL DEFAULT 0,
+                    config_policy TEXT NOT NULL DEFAULT 'preserve',
+                    FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
+                );
 
-            CREATE TABLE IF NOT EXISTS config_preferences (
-                package_id TEXT NOT NULL,
-                path       TEXT NOT NULL,
-                policy     TEXT NOT NULL,
-                PRIMARY KEY (package_id, path)
-            );
+                CREATE TABLE IF NOT EXISTS package_holds (
+                    package_id TEXT PRIMARY KEY,
+                    reason     TEXT,
+                    created_at TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS transactions (
-                id           TEXT PRIMARY KEY,
-                kind         TEXT NOT NULL,
-                package_id   TEXT NOT NULL,
-                from_version TEXT,
-                to_version   TEXT,
-                state        TEXT NOT NULL,
-                staging_dir  TEXT NOT NULL,
-                backup_dir   TEXT NOT NULL,
-                journal_json TEXT NOT NULL,
-                started_at   TEXT NOT NULL,
-                updated_at   TEXT NOT NULL
-            );
-            ",
-        )?;
+                CREATE TABLE IF NOT EXISTS config_preferences (
+                    package_id TEXT NOT NULL,
+                    path       TEXT NOT NULL,
+                    policy     TEXT NOT NULL,
+                    PRIMARY KEY (package_id, path)
+                );
+
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id           TEXT PRIMARY KEY,
+                    kind         TEXT NOT NULL,
+                    package_id   TEXT NOT NULL,
+                    from_version TEXT,
+                    to_version   TEXT,
+                    state        TEXT NOT NULL,
+                    staging_dir  TEXT NOT NULL,
+                    backup_dir   TEXT NOT NULL,
+                    journal_json TEXT NOT NULL,
+                    started_at   TEXT NOT NULL,
+                    updated_at   TEXT NOT NULL
+                );
+
+                PRAGMA user_version = 1;
+                ",
+            )?;
+        }
         Ok(())
     }
 
@@ -469,7 +509,9 @@ impl PackageDb {
     /// # Errors
     /// Returns [`EngineError::OwnershipConflict`] if any file path is owned by a different package.
     pub fn upsert_package(&mut self, pkg: &InstalledPackage) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         for f in &pkg.files {
             let existing: Option<String> = tx
