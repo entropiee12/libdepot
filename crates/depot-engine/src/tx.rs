@@ -97,6 +97,7 @@ impl TransactionManager {
             .map_err(|e| EngineError::io(&state_dir, e))?;
         fs::create_dir_all(state_dir.join("backup")).map_err(|e| EngineError::io(&state_dir, e))?;
         fs::create_dir_all(state_dir.join("trust")).map_err(|e| EngineError::io(&state_dir, e))?;
+        fs::create_dir_all(state_dir.join("cache")).map_err(|e| EngineError::io(&state_dir, e))?;
         let db = PackageDb::open(&state_dir.join("state.db"))?;
         Ok(Self {
             root,
@@ -109,6 +110,34 @@ impl TransactionManager {
     #[must_use]
     pub const fn db(&self) -> &PackageDb {
         &self.db
+    }
+
+    /// Borrow the underlying SQLite state database mutably.
+    pub fn db_mut(&mut self) -> &mut PackageDb {
+        &mut self.db
+    }
+
+    /// Remove stale files inside `<root>/.depot/cache`, returning total bytes reclaimed.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Io`] if directory traversal or removal fails.
+    pub fn clean_cache(&self) -> Result<u64> {
+        let cache_dir = self.state_dir.join("cache");
+        if !cache_dir.exists() {
+            return Ok(0);
+        }
+        let mut reclaimed = 0u64;
+        for entry in fs::read_dir(&cache_dir).map_err(|e| EngineError::io(&cache_dir, e))? {
+            let entry = entry.map_err(|e| EngineError::io(&cache_dir, e))?;
+            let path = entry.path();
+            reclaimed = reclaimed.saturating_add(dir_or_file_size(&path));
+            if path.is_dir() {
+                fs::remove_dir_all(&path).map_err(|e| EngineError::io(&path, e))?;
+            } else {
+                fs::remove_file(&path).map_err(|e| EngineError::io(&path, e))?;
+            }
+        }
+        Ok(reclaimed)
     }
 
     /// Return the configured isolated root directory.
@@ -215,16 +244,32 @@ impl TransactionManager {
     }
 
     /// Upgrade an already-installed package, honoring holds and configuration preservation precedence.
+    /// Downgrades are rejected by default; use [`Self::upgrade_with_options`] to allow them explicitly.
     ///
     /// # Errors
     /// Returns [`EngineError::PackageState`] if the package is not installed,
     /// [`EngineError::PackageHeld`] if the package is held,
+    /// [`EngineError::DowngradeRejected`] if the incoming version is lower than installed,
     /// [`EngineError::OwnershipConflict`] if a new file collides with another package,
     /// or filesystem/DB errors.
     pub fn upgrade(
         &mut self,
         payload: &PackagePayload,
         config_override: Option<ConfigPolicy>,
+    ) -> Result<TransactionSummary> {
+        self.upgrade_with_options(payload, config_override, false)
+    }
+
+    /// Upgrade (or explicitly downgrade) an already-installed package.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::DowngradeRejected`] when `downgrade_allowed` is `false`
+    /// and the incoming `SemVer` version is strictly lower than the installed version.
+    pub fn upgrade_with_options(
+        &mut self,
+        payload: &PackagePayload,
+        config_override: Option<ConfigPolicy>,
+        downgrade_allowed: bool,
     ) -> Result<TransactionSummary> {
         self.check_not_held(&payload.id)?;
         let existing = self.db.get_package(&payload.id)?.ok_or_else(|| {
@@ -233,6 +278,20 @@ impl TransactionManager {
                 payload.id
             ))
         })?;
+        if !downgrade_allowed {
+            if let (Ok(from_v), Ok(to_v)) = (
+                semver::Version::parse(&existing.version),
+                semver::Version::parse(&payload.version),
+            ) {
+                if to_v < from_v {
+                    return Err(EngineError::DowngradeRejected {
+                        package_id: payload.id.clone(),
+                        from_version: existing.version,
+                        to_version: payload.version.clone(),
+                    });
+                }
+            }
+        }
         self.apply_package(
             TransactionKind::Upgrade,
             payload,
@@ -585,4 +644,23 @@ impl TransactionManager {
 
         Ok(recovered)
     }
+}
+
+fn dir_or_file_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if meta.is_dir() {
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                total = total.saturating_add(dir_or_file_size(&entry.path()));
+            }
+        }
+        return total;
+    }
+    0
 }

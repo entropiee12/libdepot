@@ -231,7 +231,7 @@ pub struct TransactionRecord {
 }
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const SCHEMA_USER_VERSION: u32 = 1;
+pub const SCHEMA_USER_VERSION: u32 = 2;
 
 /// Default SQLite `busy_timeout` in milliseconds for safe concurrent access.
 pub const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -356,6 +356,22 @@ impl PackageDb {
                 );
 
                 PRAGMA user_version = 1;
+                ",
+            )?;
+        }
+        if current < 2 {
+            self.conn.execute_batch(
+                r"
+                ALTER TABLE packages ADD COLUMN explicitly_installed INTEGER NOT NULL DEFAULT 1;
+
+                CREATE TABLE IF NOT EXISTS package_dependencies (
+                    package_id    TEXT NOT NULL,
+                    depends_on_id TEXT NOT NULL,
+                    PRIMARY KEY (package_id, depends_on_id),
+                    FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
+                );
+
+                PRAGMA user_version = 2;
                 ",
             )?;
         }
@@ -597,6 +613,117 @@ impl PackageDb {
             .conn
             .execute("DELETE FROM packages WHERE id = ?1", params![id])?;
         Ok(affected > 0)
+    }
+
+    /// Set whether `package_id` was explicitly installed by the user (`true`) or
+    /// pulled in automatically as a dependency (`false`).
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn set_explicit(&self, package_id: &str, explicit: bool) -> Result<bool> {
+        let affected = self.conn.execute(
+            "UPDATE packages SET explicitly_installed = ?1 WHERE id = ?2",
+            params![i64::from(explicit), package_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Query whether `package_id` is marked as explicitly installed.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn is_explicit(&self, package_id: &str) -> Result<Option<bool>> {
+        let val: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT explicitly_installed FROM packages WHERE id = ?1",
+                params![package_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.map(|v| v != 0))
+    }
+
+    /// Replace the recorded runtime dependency IDs for `package_id`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn record_dependencies(&mut self, package_id: &str, deps: &[String]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM package_dependencies WHERE package_id = ?1",
+            params![package_id],
+        )?;
+        for dep in deps {
+            tx.execute(
+                "INSERT OR IGNORE INTO package_dependencies (package_id, depends_on_id) VALUES (?1, ?2)",
+                params![package_id, dep],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Compute orphaned auto-installed packages not transitively required by any
+    /// explicitly installed or held package. Returns IDs sorted alphabetically.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Database`] on SQLite failure.
+    pub fn plan_autoremove(&self) -> Result<Vec<String>> {
+        let mut pkg_stmt = self
+            .conn
+            .prepare("SELECT id, explicitly_installed FROM packages ORDER BY id ASC")?;
+        let pkgs = pkg_stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let holds: std::collections::BTreeSet<String> = self
+            .list_holds()?
+            .into_iter()
+            .map(|h| h.package_id)
+            .collect();
+
+        let mut dep_stmt = self
+            .conn
+            .prepare("SELECT package_id, depends_on_id FROM package_dependencies")?;
+        let mut dep_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in
+            dep_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        {
+            let (pkg, dep) = row?;
+            dep_map.entry(pkg).or_default().push(dep);
+        }
+
+        // BFS from every explicit or held package to mark all reachable dependencies.
+        let mut keep: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut stack: Vec<String> = pkgs
+            .iter()
+            .filter(|(id, explicit)| *explicit || holds.contains(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        while let Some(curr) = stack.pop() {
+            if !keep.insert(curr.clone()) {
+                continue;
+            }
+            if let Some(deps) = dep_map.get(&curr) {
+                for dep in deps {
+                    if !keep.contains(dep) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+
+        let orphans = pkgs
+            .into_iter()
+            .filter(|(id, explicit)| !explicit && !keep.contains(id))
+            .map(|(id, _)| id)
+            .collect();
+        Ok(orphans)
     }
 
     /// Place a hold/pin on `package_id`, preventing upgrades or removals without explicit override.
