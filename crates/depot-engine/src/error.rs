@@ -92,6 +92,19 @@ pub enum EngineError {
         reason: Option<String>,
     },
 
+    /// Downgrade refused because `downgrade_allowed` was `false`.
+    #[error(
+        "downgrade rejected for '{package_id}': installed {from_version} > target {to_version}"
+    )]
+    DowngradeRejected {
+        /// Package identifier.
+        package_id: String,
+        /// Currently installed version.
+        from_version: String,
+        /// Incoming lower version.
+        to_version: String,
+    },
+
     /// SQLite database failed integrity verification.
     #[error("database integrity check failed: {0}")]
     DatabaseIntegrity(String),

@@ -25,6 +25,100 @@ use crate::tx::{PackagePayload, TransactionManager, TransactionSummary};
 /// Engine ABI version exported to frontends (e.g. `depot.apk` and `depot-cli`).
 pub const LIBDEPOT_ABI_VERSION: &str = "0.1.0";
 
+/// Structured progress event emitted during sync, download, install, upgrade,
+/// remove, or cache-cleanup operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ProgressEvent {
+    /// Repository synchronization started.
+    SyncStarted {
+        /// Repository identifier.
+        repo_id: String,
+    },
+    /// Repository synchronization finished.
+    SyncCompleted {
+        /// Repository identifier.
+        repo_id: String,
+        /// Number of verified targets discovered.
+        target_count: usize,
+    },
+    /// Package install/upgrade/remove started.
+    TransactionStarted {
+        /// Operation kind (`install`, `upgrade`, `remove`).
+        kind: String,
+        /// Target package identifier.
+        package_id: String,
+    },
+    /// Package install/upgrade/remove finished.
+    TransactionCompleted {
+        /// Operation kind (`install`, `upgrade`, `remove`).
+        kind: String,
+        /// Target package identifier.
+        package_id: String,
+        /// Committed transaction ID.
+        tx_id: String,
+    },
+    /// Cache cleanup finished.
+    CacheCleaned {
+        /// Bytes reclaimed inside `<root>/.depot/cache`.
+        bytes_reclaimed: u64,
+    },
+}
+
+/// Optional progress listener callback invoked by [`EngineHandle`] operations.
+pub type ProgressCallback = Box<dyn Fn(ProgressEvent) + Send>;
+
+/// Result of checking available disk space for an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpaceCheck {
+    /// Minimum bytes requested.
+    pub required_bytes: u64,
+    /// Available bytes detected, if the platform reported it.
+    pub available_bytes: Option<u64>,
+    /// Whether the requirement is satisfied (conservative `true` when unknown).
+    pub sufficient: bool,
+}
+
+/// Check available disk space at `path` against `required_bytes` without `unsafe`.
+///
+/// On Unix, parses `df -kP` output safely; if unavailable on a platform, returns
+/// `available_bytes: None` and `sufficient: true`.
+#[must_use]
+pub fn check_disk_space(path: &Path, required_bytes: u64) -> DiskSpaceCheck {
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("df")
+            .arg("-kP")
+            .arg(path)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = text.lines().nth(1) {
+                    if let Some(avail_kb) = line
+                        .split_whitespace()
+                        .nth(3)
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        let avail_bytes = avail_kb.saturating_mul(1024);
+                        return DiskSpaceCheck {
+                            required_bytes,
+                            available_bytes: Some(avail_bytes),
+                            sufficient: avail_bytes >= required_bytes,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    let _ = path;
+    DiskSpaceCheck {
+        required_bytes,
+        available_bytes: None,
+        sufficient: true,
+    }
+}
+
 /// Serializable summary of an installed package for JNI/FFI consumers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageSummaryDto {
@@ -65,6 +159,7 @@ pub struct EngineHandle {
     tx: TransactionManager,
     host_arch: Arch,
     cancel_flag: Arc<AtomicBool>,
+    progress_cb: Option<ProgressCallback>,
 }
 
 impl EngineHandle {
@@ -78,7 +173,19 @@ impl EngineHandle {
             tx,
             host_arch,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            progress_cb: None,
         })
+    }
+
+    /// Install an optional callback invoked with structured [`ProgressEvent`] updates.
+    pub fn set_progress_callback(&mut self, cb: Option<ProgressCallback>) {
+        self.progress_cb = cb;
+    }
+
+    fn emit(&self, event: ProgressEvent) {
+        if let Some(cb) = &self.progress_cb {
+            cb(event);
+        }
     }
 
     /// Return a cloneable handle to the cooperative cancellation flag.
@@ -128,6 +235,24 @@ impl EngineHandle {
         self.tx.repo_datastore_dir(repo_id)
     }
 
+    /// Remove stale files inside `<root>/.depot/cache`, returning bytes reclaimed.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Io`] on filesystem failure.
+    pub fn clean_cache(&self) -> Result<u64> {
+        let reclaimed = self.tx.clean_cache()?;
+        self.emit(ProgressEvent::CacheCleaned {
+            bytes_reclaimed: reclaimed,
+        });
+        Ok(reclaimed)
+    }
+
+    /// Check available disk space inside the isolated root.
+    #[must_use]
+    pub fn check_disk_space(&self, required_bytes: u64) -> DiskSpaceCheck {
+        check_disk_space(self.tx.root(), required_bytes)
+    }
+
     /// Synchronize and verify a TUF repository using [`tough`], returning its verified targets.
     ///
     /// # Errors
@@ -140,6 +265,9 @@ impl EngineHandle {
         trusted_root_bytes: &[u8],
     ) -> Result<Vec<TargetSummary>> {
         self.check_cancelled()?;
+        self.emit(ProgressEvent::SyncStarted {
+            repo_id: repo_id.to_string(),
+        });
         let datastore = self.repo_datastore_dir(repo_id);
         let repo = VerifiedRepository::load_blocking(
             repo_id,
@@ -149,7 +277,12 @@ impl EngineHandle {
             &datastore,
         )?;
         self.check_cancelled()?;
-        Ok(repo.targets())
+        let targets = repo.targets();
+        self.emit(ProgressEvent::SyncCompleted {
+            repo_id: repo_id.to_string(),
+            target_count: targets.len(),
+        });
+        Ok(targets)
     }
 
     /// List installed packages as JSON-serializable DTOs.
@@ -220,6 +353,30 @@ impl EngineHandle {
         self.get_installed(package_id)
     }
 
+    /// Mark an installed package as explicitly installed (`true`) or auto-installed (`false`).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite update fails.
+    pub fn set_explicit(&self, package_id: &str, explicit: bool) -> Result<bool> {
+        self.tx.db().set_explicit(package_id, explicit)
+    }
+
+    /// Record runtime dependency IDs for an installed package (used by [`Self::plan_autoremove`]).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite update fails.
+    pub fn record_dependencies(&mut self, package_id: &str, deps: &[String]) -> Result<()> {
+        self.tx.db_mut().record_dependencies(package_id, deps)
+    }
+
+    /// Compute orphaned auto-installed packages not required by any explicit or held package.
+    ///
+    /// # Errors
+    /// Returns an error if reading the SQLite database fails.
+    pub fn plan_autoremove(&self) -> Result<Vec<String>> {
+        self.tx.db().plan_autoremove()
+    }
+
     /// Generate a dependency resolution plan honoring host architecture, available ABIs,
     /// and currently held packages in SQLite.
     ///
@@ -249,10 +406,6 @@ impl EngineHandle {
 
     /// Compute an upgrade plan across all installed packages while honoring SQLite
     /// `package_holds`, host architecture compatibility, and ABI constraints.
-    ///
-    /// For each non-held installed package, selects the winning compatible candidate
-    /// using repository priority ordering (`repo_priority` desc, `version` desc,
-    /// `repo_id` asc) and emits an [`UpgradeCandidate`] only when `to_version > from_version`.
     ///
     /// # Errors
     /// Returns [`EngineError::Cancelled`] if cancelled, [`EngineError::Semver`] if an
@@ -327,20 +480,56 @@ impl EngineHandle {
     /// Returns an error if cancelled, on ownership conflicts, duplicate install, or I/O failure.
     pub fn install(&mut self, payload: &PackagePayload) -> Result<TransactionSummary> {
         self.check_cancelled()?;
-        self.tx.install(payload)
+        self.emit(ProgressEvent::TransactionStarted {
+            kind: "install".into(),
+            package_id: payload.id.clone(),
+        });
+        let summary = self.tx.install(payload)?;
+        self.emit(ProgressEvent::TransactionCompleted {
+            kind: "install".into(),
+            package_id: payload.id.clone(),
+            tx_id: summary.tx_id.clone(),
+        });
+        Ok(summary)
     }
 
-    /// Upgrade an installed package inside the isolated root.
+    /// Upgrade an installed package inside the isolated root (rejects downgrades by default).
     ///
     /// # Errors
-    /// Returns an error if cancelled, held, missing, conflicting, or on I/O failure.
+    /// Returns an error if cancelled, held, missing, downgrade rejected, conflicting, or on I/O failure.
     pub fn upgrade(
         &mut self,
         payload: &PackagePayload,
         config_override: Option<ConfigPolicy>,
     ) -> Result<TransactionSummary> {
+        self.upgrade_with_options(payload, config_override, false)
+    }
+
+    /// Upgrade (or explicitly downgrade) an installed package inside the isolated root.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::DowngradeRejected`] if `downgrade_allowed` is `false` and the
+    /// target version is lower than the installed version.
+    pub fn upgrade_with_options(
+        &mut self,
+        payload: &PackagePayload,
+        config_override: Option<ConfigPolicy>,
+        downgrade_allowed: bool,
+    ) -> Result<TransactionSummary> {
         self.check_cancelled()?;
-        self.tx.upgrade(payload, config_override)
+        self.emit(ProgressEvent::TransactionStarted {
+            kind: "upgrade".into(),
+            package_id: payload.id.clone(),
+        });
+        let summary = self
+            .tx
+            .upgrade_with_options(payload, config_override, downgrade_allowed)?;
+        self.emit(ProgressEvent::TransactionCompleted {
+            kind: "upgrade".into(),
+            package_id: payload.id.clone(),
+            tx_id: summary.tx_id.clone(),
+        });
+        Ok(summary)
     }
 
     /// Remove an installed package inside the isolated root.
@@ -353,7 +542,17 @@ impl EngineHandle {
         config_override: Option<ConfigPolicy>,
     ) -> Result<TransactionSummary> {
         self.check_cancelled()?;
-        self.tx.remove(package_id, config_override)
+        self.emit(ProgressEvent::TransactionStarted {
+            kind: "remove".into(),
+            package_id: package_id.to_string(),
+        });
+        let summary = self.tx.remove(package_id, config_override)?;
+        self.emit(ProgressEvent::TransactionCompleted {
+            kind: "remove".into(),
+            package_id: package_id.to_string(),
+            tx_id: summary.tx_id.clone(),
+        });
+        Ok(summary)
     }
 
     /// Place a hold/pin on `package_id`.
