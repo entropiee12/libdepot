@@ -2,10 +2,13 @@
 
 //! Repository configuration, explicit priority ordering, and multi-repo selection.
 
+use std::collections::BTreeMap;
+
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::abi::{AbiRequirement, Arch};
 use crate::error::{EngineError, Result};
 
 /// Configuration for a single Depot package repository.
@@ -127,4 +130,129 @@ pub fn select_preferred_index(candidates: &[RepoCandidate<'_>]) -> Option<usize>
                 .then_with(|| b.repo_id.cmp(a.repo_id))
         })
         .map(|(idx, _)| idx)
+}
+
+/// Package metadata entry inside a repository index document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoIndexEntry {
+    /// Package identifier.
+    pub id: String,
+    /// Human-readable display name.
+    #[serde(default)]
+    pub name: String,
+    /// Package `SemVer` version.
+    pub version: Version,
+    /// Single primary category.
+    #[serde(default)]
+    pub primary_category: String,
+    /// Searchable tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Relative target path inside the repository.
+    #[serde(default)]
+    pub target_path: String,
+    /// Optional lowercase hex SHA-256 digest.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// Supported architectures (empty = architecture-independent).
+    #[serde(default)]
+    pub architectures: Vec<Arch>,
+    /// Required shared-library ABIs.
+    #[serde(default)]
+    pub abi_requires: Vec<AbiRequirement>,
+}
+
+const fn default_index_schema() -> u32 {
+    1
+}
+
+/// Parsed JSON repository index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoIndex {
+    /// Index schema version (currently `1`).
+    #[serde(default = "default_index_schema")]
+    pub schema: u32,
+    /// Repository identifier that owns this index.
+    pub repo_id: String,
+    /// Package entries published by the repository.
+    #[serde(default)]
+    pub packages: Vec<RepoIndexEntry>,
+}
+
+/// Winning package entry after merging multiple repository indexes by priority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedRepoEntry {
+    /// Winning package entry.
+    pub entry: RepoIndexEntry,
+    /// Winning repository ID.
+    pub repo_id: String,
+    /// Priority of the winning repository.
+    pub repo_priority: i32,
+}
+
+/// Parse and validate a JSON repository index.
+///
+/// # Errors
+/// Returns [`EngineError::Json`] if JSON is malformed, or [`EngineError::InvalidRepoConfig`]
+/// if `schema != 1`, `repo_id` is empty, or any entry has an empty package ID.
+pub fn parse_repo_index(input: &str) -> Result<RepoIndex> {
+    let index: RepoIndex = serde_json::from_str(input)?;
+    if index.schema != 1 {
+        return Err(EngineError::InvalidRepoConfig(format!(
+            "unsupported repository index schema {}",
+            index.schema
+        )));
+    }
+    if index.repo_id.trim().is_empty() {
+        return Err(EngineError::InvalidRepoConfig(
+            "repository index repo_id must not be empty".into(),
+        ));
+    }
+    for pkg in &index.packages {
+        if pkg.id.trim().is_empty() {
+            return Err(EngineError::InvalidRepoConfig(format!(
+                "repository index '{}' contains an entry with an empty package id",
+                index.repo_id
+            )));
+        }
+    }
+    Ok(index)
+}
+
+/// Merge multiple `(repo_priority, RepoIndex)` pairs into a single canonical list
+/// sorted by package ID.
+///
+/// Conflict resolution per package ID:
+/// 1. Higher `repo_priority` wins (even if a lower-priority repo has a newer version).
+/// 2. Higher `version` wins within equal priority.
+/// 3. Lexicographically smaller `repo_id` breaks any remaining tie.
+#[must_use]
+pub fn merge_indexes_by_priority(indexes: &[(i32, RepoIndex)]) -> Vec<MergedRepoEntry> {
+    let mut winners: BTreeMap<String, MergedRepoEntry> = BTreeMap::new();
+    for (priority, index) in indexes {
+        for entry in &index.packages {
+            let replace = match winners.get(&entry.id) {
+                None => true,
+                Some(current) => {
+                    (*priority, &entry.version, std::cmp::Reverse(&index.repo_id))
+                        > (
+                            current.repo_priority,
+                            &current.entry.version,
+                            std::cmp::Reverse(&current.repo_id),
+                        )
+                }
+            };
+            if replace {
+                winners.insert(
+                    entry.id.clone(),
+                    MergedRepoEntry {
+                        entry: entry.clone(),
+                        repo_id: index.repo_id.clone(),
+                        repo_priority: *priority,
+                    },
+                );
+            }
+        }
+    }
+    winners.into_values().collect()
 }
