@@ -15,7 +15,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::abi::{AbiProvider, Arch};
+use crate::abi::{check_abi_compatible, check_arch_compatible, AbiProvider, Arch};
 use crate::db::{ConfigPolicy, InstalledPackage, PackageHold};
 use crate::error::{EngineError, Result};
 use crate::resolver::{resolve, PackageCandidate, ResolveOptions, ResolvedPackage};
@@ -42,6 +42,19 @@ pub struct PackageSummaryDto {
     pub repo_id: String,
     /// Whether this package is currently held/pinned.
     pub held: bool,
+}
+
+/// Planned upgrade entry returned by [`EngineHandle::plan_upgrade_all`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeCandidate {
+    /// Package identifier.
+    pub package_id: String,
+    /// Currently installed `SemVer` version.
+    pub from_version: Version,
+    /// Target upgraded `SemVer` version.
+    pub to_version: Version,
+    /// Winning repository ID providing `to_version`.
+    pub repo_id: String,
 }
 
 /// Safe, panic-free façade handle wrapping a [`TransactionManager`] for frontends.
@@ -232,6 +245,80 @@ impl EngineHandle {
             held_packages,
         };
         resolve(candidates, requests, &options)
+    }
+
+    /// Compute an upgrade plan across all installed packages while honoring SQLite
+    /// `package_holds`, host architecture compatibility, and ABI constraints.
+    ///
+    /// For each non-held installed package, selects the winning compatible candidate
+    /// using repository priority ordering (`repo_priority` desc, `version` desc,
+    /// `repo_id` asc) and emits an [`UpgradeCandidate`] only when `to_version > from_version`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Cancelled`] if cancelled, [`EngineError::Semver`] if an
+    /// installed version string is invalid, or [`EngineError::Database`] on SQLite failure.
+    pub fn plan_upgrade_all(
+        &self,
+        installed: &[InstalledPackage],
+        candidates: &[PackageCandidate],
+        available_abis: &[AbiProvider],
+    ) -> Result<Vec<UpgradeCandidate>> {
+        self.check_cancelled()?;
+        let held = self.tx.db().held_installed_versions()?;
+
+        let mut best: std::collections::BTreeMap<&str, &PackageCandidate> =
+            std::collections::BTreeMap::new();
+        for cand in candidates {
+            if check_arch_compatible(&cand.architectures, self.host_arch).is_err() {
+                continue;
+            }
+            let abi_ok = cand.abi_requires.iter().all(|req| {
+                available_abis
+                    .iter()
+                    .any(|prov| check_abi_compatible(prov, req).is_ok())
+            });
+            if !abi_ok {
+                continue;
+            }
+            let replace = match best.get(cand.id.as_str()) {
+                None => true,
+                Some(current) => {
+                    (
+                        cand.repo_priority,
+                        &cand.version,
+                        std::cmp::Reverse(&cand.repo_id),
+                    ) > (
+                        current.repo_priority,
+                        &current.version,
+                        std::cmp::Reverse(&current.repo_id),
+                    )
+                }
+            };
+            if replace {
+                best.insert(cand.id.as_str(), cand);
+            }
+        }
+
+        let mut upgrades = Vec::new();
+        for pkg in installed {
+            if held.contains_key(&pkg.id) {
+                continue;
+            }
+            let Some(chosen) = best.get(pkg.id.as_str()) else {
+                continue;
+            };
+            let current_ver = Version::parse(&pkg.version)?;
+            if chosen.version > current_ver {
+                upgrades.push(UpgradeCandidate {
+                    package_id: pkg.id.clone(),
+                    from_version: current_ver,
+                    to_version: chosen.version.clone(),
+                    repo_id: chosen.repo_id.clone(),
+                });
+            }
+        }
+        upgrades.sort_by(|a, b| a.package_id.cmp(&b.package_id));
+        Ok(upgrades)
     }
 
     /// Install a package inside the isolated root.
