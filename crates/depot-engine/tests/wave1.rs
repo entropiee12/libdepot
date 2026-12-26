@@ -265,4 +265,16 @@ fn fdroid_index_v2_parses_and_rejects_http_or_bad_sha256() {
         parse_fdroid_index_v2("bad", &https_url, &bad_sha),
         Err(EngineError::InvalidRepoConfig(_))
     ));
+
+    // Reject path traversal and backslashes in F-Droid file.name.
+    for evil in ["../evil.apk", "/../../etc/passwd", "dir\\\\evil.apk"] {
+        let bad_path = sample.replace("/demo-1.2.3.apk", evil);
+        assert!(
+            matches!(
+                parse_fdroid_index_v2("bad", &https_url, &bad_path),
+                Err(EngineError::InvalidRepoConfig(_))
+            ),
+            "expected rejection for {evil}"
+        );
+    }
 }

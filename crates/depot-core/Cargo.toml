@@ -8,8 +8,8 @@ repository.workspace = true
 description = "Core package-format re-exports and wrappers for libdepot, backed by depot-format."
 
 [dependencies]
-# Pinned to entropiee12/depot-format main squash commit.
-depot-format = { git = "https://github.com/entropiee12/depot-format.git", rev = "30d2e7877da8c58facd84e616457aa547ff582d3" }
+# Pinned to entropiee12/depot-format main (`04a12e0`).
+depot-format = { git = "https://github.com/entropiee12/depot-format.git", rev = "04a12e036c50da1ab94f6dbbeb5ad06c149392a3" }
 
 [dev-dependencies]
 tar = "0.4"

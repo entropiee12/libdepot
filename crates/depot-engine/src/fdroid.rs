@@ -182,7 +182,18 @@ pub fn parse_fdroid_index_v2(repo_id: &str, repo_url: &Url, input: &str) -> Resu
             .cloned()
             .unwrap_or_else(|| "apps".into());
         let tags = pkg.metadata.categories.into_iter().skip(1).collect();
-        let target_path = latest.file.name.trim_start_matches('/').to_string();
+        let raw_path = latest
+            .file
+            .name
+            .strip_prefix('/')
+            .unwrap_or(&latest.file.name);
+        let target_path =
+            depot_core::archive::validate_and_normalize_path(raw_path).map_err(|e| {
+                EngineError::InvalidRepoConfig(format!(
+                    "F-Droid package '{pkg_id}' has unsafe target path '{}': {e}",
+                    latest.file.name
+                ))
+            })?;
 
         packages.push(RepoIndexEntry {
             id: pkg_id,
