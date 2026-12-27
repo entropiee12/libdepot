@@ -160,6 +160,39 @@ pub struct RepoIndexEntry {
     /// Required shared-library ABIs.
     #[serde(default)]
     pub abi_requires: Vec<AbiRequirement>,
+    /// Optional short summary / description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional author or publisher name.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Optional SPDX license expression.
+    #[serde(default)]
+    pub license: Option<String>,
+    /// Optional homepage URL (`https://` only).
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// Optional source repository URL (`https://` only).
+    #[serde(default)]
+    pub source_code: Option<String>,
+    /// Optional icon path or `https://` URL.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Optional screenshot paths or `https://` URLs.
+    #[serde(default)]
+    pub screenshots: Vec<String>,
+    /// Optional changelog / release notes text or reference.
+    #[serde(default)]
+    pub changelog: Option<String>,
+    /// Optional Unix timestamp in milliseconds when package was added.
+    #[serde(default)]
+    pub added_ms: Option<i64>,
+    /// Optional Unix timestamp in milliseconds when package was last updated.
+    #[serde(default)]
+    pub last_updated_ms: Option<i64>,
+    /// Optional minimum Android API level.
+    #[serde(default)]
+    pub min_sdk_version: Option<u32>,
 }
 
 const fn default_index_schema() -> u32 {
